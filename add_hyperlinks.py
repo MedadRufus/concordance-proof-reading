@@ -13,9 +13,23 @@ import re
 
 from odf import teletype
 from odf.opendocument import load
+from odf.style import Style, TextProperties
 from odf.text import P
 
+from proofreading_checks import (
+    LORD_SC_MARKER,
+    CheckContext,
+    comma_flag_html,
+    find_comma_problems,
+    find_lord_problems,
+    load_lord_forms,
+    lord_flag_html,
+    placeholder,
+)
+
 KJV_JSON_PATH = "kjv"
+# Which Lord / LORD form the KJV prints in each verse that has one (see README, "Lord / LORD check").
+LORD_FORMS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "lord_forms.json")
 
 # Bible book abbreviation mapping
 BOOK_ABBR_TO_FULL = {
@@ -814,7 +828,9 @@ def convert_odt_bytes_to_html(odt_bytes):
     doc = load(bio)
 
     issues: list = []
-    paragraphs = extract_paragraphs(doc, kjv_verses, issues)
+    paragraphs = extract_paragraphs(
+        doc, kjv_verses, issues, lord_forms=load_lord_forms(LORD_FORMS_PATH)
+    )
 
     style = ""  # styles are now in write_html directly
 
@@ -872,17 +888,34 @@ def extract_root_word(txt):
     return root_word
 
 
-LORD_SC_MARKER = "\x00LORD_SC\x00"  # placeholder preserved through plain-text processing
 
+_FO_FONT_VARIANT = ("urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0", "font-variant")
 _TEXT_ATTR  = ("urn:oasis:names:tc:opendocument:xmlns:text:1.0", "style-name")
 _SPACE_ATTR = ("urn:oasis:names:tc:opendocument:xmlns:text:1.0", "c")
 _SPACE_QNAME = ("urn:oasis:names:tc:opendocument:xmlns:text:1.0", "s")
 
 
-def _extract_text_with_lord(elem) -> str:
+def small_caps_style_names(doc) -> set:
+    """Names of every character style in the ODT that is set in small capitals.
+
+    LibreOffice numbers its automatic styles (T1685, T1686 ...) differently in every file, so the
+    formatting is what identifies them. "T9990" is kept for files made by the older tooling.
+    """
+    names = {"T9990"}
+    for container in (doc.automaticstyles, doc.styles):
+        for style in container.getElementsByType(Style):
+            for props in style.getElementsByType(TextProperties):
+                if props.attributes.get(_FO_FONT_VARIANT) == "small-caps":
+                    names.add(style.getAttribute("name"))
+    return names
+
+
+def _extract_text_with_lord(elem, small_caps=None) -> str:
     """Extract text from an ODT paragraph element, replacing
-    L + <text:span T9990>ord</text:span>  with LORD_SC_MARKER."""
+    L + <text:span small-caps>ord</text:span>  with LORD_SC_MARKER."""
     from odf.element import Element
+
+    small_caps = small_caps or {"T9990"}
 
     parts = []
 
@@ -896,7 +929,7 @@ def _extract_text_with_lord(elem) -> str:
             parts.append(" " * count)
             return
         # Check for our small-caps span
-        if node.attributes.get(_TEXT_ATTR) == "T9990":
+        if node.attributes.get(_TEXT_ATTR) in small_caps:
             inner = "".join(
                 str(c) for c in node.childNodes
                 if not isinstance(c, Element)
@@ -915,13 +948,78 @@ def _extract_text_with_lord(elem) -> str:
     return "".join(parts)
 
 
-def extract_paragraphs(doc, verses, issues: list, lord_lookup: dict = None):
+def _new_issue(issues, kind, label, detail, root):
+    """Append an issue and return its id."""
+    issue_id = f"issue-{len(issues)}"
+    issues.append({"id": issue_id, "type": kind, "label": label, "detail": detail, "root": root})
+    return issue_id
+
+
+def _flag_comma_problems(seg, spans, context, first_segment):
+    """Return [(start, end, key, html)] for references with a missing comma / missing space."""
+    edits = []
+    for problem in find_comma_problems(seg, spans, first_segment):
+        if problem.kind == "missing-comma":
+            detail = "no comma before this reference"
+        else:
+            detail = "no space after the comma"
+        issue_id = _new_issue(
+            context.issues, problem.kind, problem.ref_text, detail, context.root_word
+        )
+        flag = comma_flag_html(issue_id, problem)
+        edits.append((problem.insert_at, problem.insert_at, "C", flag))
+    return edits
+
+
+def _flag_lord_problems(seg, spans, context):
+    """Return [(start, end, key, html)] for Lord / LORD words the cited verses do not support."""
+    if not spans or not context.lord_forms:
+        return []
+    refs = parse_references_with_root(seg, context.verses, context.root_word)
+    cited = [ref.get_full_verse_key() for ref in refs]
+    edits = []
+    for problem in find_lord_problems(seg[: spans[0][0]], cited, context.lord_forms):
+        keys = ", ".join(key for key, _ in problem.cited)
+        issue_id = _new_issue(context.issues, "lord-form", problem.shown, keys, context.root_word)
+        edits.append((problem.start, problem.end, "W", lord_flag_html(issue_id, problem)))
+    return edits
+
+
+def flag_segment(seg, context, first_segment):
+    """Run the comma and Lord / LORD checks on one segment ("phrase, ref; ref").
+
+    Returns (segment with placeholders where a flag belongs, {placeholder: flag html}). The
+    placeholders keep the flags out of the way of the reference linking; `restore_flags`
+    puts them back.
+    """
+    spans = [(m.start(), m.end()) for m in ref_pattern.finditer(seg)]
+    edits = _flag_comma_problems(seg, spans, context, first_segment)
+    edits += _flag_lord_problems(seg, spans, context)
+    replacements = {}
+    for start, end, key, flag in sorted(edits, key=lambda e: e[0], reverse=True):
+        token = placeholder(key, len(replacements))
+        replacements[token] = flag
+        seg = seg[:start] + token + seg[end:]
+    return seg, replacements
+
+
+def restore_flags(seg_html, replacements):
+    """Swap the placeholders from `flag_segment` for their HTML."""
+    for token, flag in replacements.items():
+        seg_html = seg_html.replace(token, flag)
+    return seg_html
+
+
+def extract_paragraphs(
+    doc, verses, issues: list, lord_lookup: dict = None, lord_forms: dict = None
+):
     paragraphs = []
 
     all_elements = doc.getElementsByType(P)
+    small_caps = small_caps_style_names(doc)
 
     for idx, elem in enumerate(all_elements):
-        raw_txt = _extract_text_with_lord(elem)
+        raw_txt = _extract_text_with_lord(elem, small_caps)
         if not raw_txt.strip():
             continue
         txt = re.sub(r"[ \t\r\n]+", " ", raw_txt).strip()
@@ -959,8 +1057,10 @@ def extract_paragraphs(doc, verses, issues: list, lord_lookup: dict = None):
         substitution_func = create_substitution_function(verses, root_word, issues)
 
         rendered_segments = []
+        check_context = CheckContext(verses, lord_forms or {}, issues, root_word)
 
-        for seg in segments:
+        for seg_number, seg in enumerate(segments):
+            seg, flags = flag_segment(seg, check_context, seg_number == 0)
             if lord_lookup:
                 # Replace LORD/Lord in plain text BEFORE ref linkification,
                 # using nearest KJV verse to determine the correct form.
@@ -976,7 +1076,7 @@ def extract_paragraphs(doc, verses, issues: list, lord_lookup: dict = None):
             # Convert LORD_SC_MARKER (from ODT small-caps span) to HTML
             new_seg = new_seg.replace(LORD_SC_MARKER, 'L<span class="lord-sc">ord</span>')
             new_seg = highlight_orphan_numbers(new_seg, issues)
-            rendered_segments.append(new_seg)
+            rendered_segments.append(restore_flags(new_seg, flags))
 
         final_line = f"<strong>{html.escape(root_word)}</strong> " + " | ".join(rendered_segments)
         final_line = final_line.replace(LORD_SC_MARKER, 'L<span class="lord-sc">ord</span>')
@@ -1058,6 +1158,9 @@ def build_issues_panel(issues: list) -> str:
     n_unlinked = counts.get("unlinked-ref", 0)
     n_variant  = counts.get("variant-form", 0)
     n_order    = counts.get("order", 0)
+    n_comma    = counts.get("missing-comma", 0)
+    n_space    = counts.get("comma-no-space", 0)
+    n_lord     = counts.get("lord-form", 0)
 
     # Group rows by type so editor can tackle one category at a time
     sections = [
@@ -1071,6 +1174,12 @@ def build_issues_panel(issues: list) -> str:
          "The heading word appears in a different form in this verse (e.g. abased for ABASE)."),
         ("unlinked-ref",  "🔗 Unlinked number",   "panel-unlinked", n_unlinked,
          "Looks like a reference but has no book name — add the book abbreviation."),
+        ("missing-comma", "▾ Missing comma",       "panel-comma",    n_comma,
+         "A phrase runs straight into its reference — add a comma before the reference."),
+        ("comma-no-space", "▾ Missing space",     "panel-comma",    n_space,
+         "There is a comma but no space after it, before the reference."),
+        ("lord-form",     "Lord / LORD",           "panel-lord",     n_lord,
+         "The phrase shows Lord or small-capital LORD, but the KJV prints the other in the cited verse(s)."),
     ]
 
     html_parts = ['<div id="issues-panel">']
@@ -1083,6 +1192,8 @@ def build_issues_panel(issues: list) -> str:
         f'<span class="pc noroot">{n_noroot} wrong verse?</span>'
         f'<span class="pc variant">{n_variant} variant</span>'
         f'<span class="pc unlinked">{n_unlinked} unlinked</span>'
+        f'<span class="pc comma">{n_comma + n_space} comma</span>'
+        f'<span class="pc lord">{n_lord} Lord/LORD</span>'
         f'</span>'
     )
     html_parts.append('</div>')  # panel-header
@@ -1127,6 +1238,8 @@ def build_legend() -> str:
   <span class="leg leg-noroot">Amber background = ⚠ wrong verse? — heading word not found in verse</span>
   <span class="leg leg-unlinked">Red underline = 🔗 unlinked number — missing book name</span>
   <span class="leg leg-order">Orange left border = ↕ out of alphabetical order</span>
+  <span class="leg leg-comma">Red ▾ = missing comma (or the space after it) before a reference</span>
+  <span class="leg leg-lord">Purple = Lord / LORD does not match the KJV verse(s) cited</span>
   &nbsp;&nbsp;<strong>Lord:</strong>
   <span class="leg">L<span class="lord-sc">ord</span> = <em>LORD</em> in KJV (YHWH)</span>
   <span class="leg">Lord = <em>Lord</em> in KJV (Adonai)</span>
@@ -1418,6 +1531,31 @@ p.root-out-of-order strong:first-child {
 
 /* LORD (tetragrammaton): L + small-caps ord, matching ODT rendering */
 .lord-sc { font-variant: small-caps; }
+
+/* ── Comma and Lord / LORD checks ─────────────────────────────── */
+.comma-flag {
+    color: #cc0000;
+    font-weight: bold;
+    background: #ffe6e6;
+    border-radius: 2px;
+    padding: 0 2px;
+    cursor: help;
+}
+.lord-flag {
+    background: #ece4ff;
+    border-bottom: 2px solid #6a3fd0;
+    border-radius: 2px;
+    padding: 0 2px;
+    cursor: help;
+}
+.leg-comma { background: #ffe6e6; color: #cc0000; font-weight: bold; }
+.leg-lord  { background: #ece4ff; color: #4a2a9a; border-bottom: 2px solid #6a3fd0; }
+.pc.comma  { background: #ffe6e6; color: #cc0000; }
+.pc.lord   { background: #ece4ff; color: #4a2a9a; }
+.panel-comma .section-heading { color: #cc0000; }
+.panel-lord  .section-heading { color: #4a2a9a; }
+.tip-comma { background: #cc0000; color: #fff; }
+.tip-lord  { background: #6a3fd0; color: #fff; }
 
 /* ── Scroll-to highlight ──────────────────────────────────────── */
 :target {
