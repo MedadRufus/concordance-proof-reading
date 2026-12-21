@@ -1186,14 +1186,14 @@ def build_issues_panel(issues: list) -> str:
     html_parts.append('<div id="panel-header">')
     html_parts.append('<strong>Issues to fix</strong>')
     # Each pill is a plain link to its section (no JavaScript, the site's CSP blocks scripts).
-    # The comma pill covers two sections, so it jumps to the first one that has entries.
     pills = [
         ("order", n_order, f"{n_order} order", ["order"]),
         ("missing", n_missing, f"{n_missing} wrong ref", ["ref-not-found"]),
         ("noroot", n_noroot, f"{n_noroot} wrong verse?", ["root-missing"]),
         ("variant", n_variant, f"{n_variant} variant", ["variant-form"]),
         ("unlinked", n_unlinked, f"{n_unlinked} unlinked", ["unlinked-ref"]),
-        ("comma", n_comma + n_space, f"{n_comma + n_space} comma", ["missing-comma", "comma-no-space"]),
+        ("comma", n_comma, f"{n_comma} no comma", ["missing-comma"]),
+        ("comma", n_space, f"{n_space} no space", ["comma-no-space"]),
         ("lord", n_lord, f"{n_lord} Lord/LORD", ["lord-form"]),
     ]
     pill_html = []
