@@ -1185,24 +1185,32 @@ def build_issues_panel(issues: list) -> str:
     html_parts = ['<div id="issues-panel">']
     html_parts.append('<div id="panel-header">')
     html_parts.append('<strong>Issues to fix</strong>')
-    html_parts.append(
-        f'<span class="panel-counts">'
-        f'<span class="pc order">{n_order} order</span>'
-        f'<span class="pc missing">{n_missing} wrong ref</span>'
-        f'<span class="pc noroot">{n_noroot} wrong verse?</span>'
-        f'<span class="pc variant">{n_variant} variant</span>'
-        f'<span class="pc unlinked">{n_unlinked} unlinked</span>'
-        f'<span class="pc comma">{n_comma + n_space} comma</span>'
-        f'<span class="pc lord">{n_lord} Lord/LORD</span>'
-        f'</span>'
-    )
+    # Each pill is a plain link to its section (no JavaScript, the site's CSP blocks scripts).
+    # The comma pill covers two sections, so it jumps to the first one that has entries.
+    pills = [
+        ("order", n_order, f"{n_order} order", ["order"]),
+        ("missing", n_missing, f"{n_missing} wrong ref", ["ref-not-found"]),
+        ("noroot", n_noroot, f"{n_noroot} wrong verse?", ["root-missing"]),
+        ("variant", n_variant, f"{n_variant} variant", ["variant-form"]),
+        ("unlinked", n_unlinked, f"{n_unlinked} unlinked", ["unlinked-ref"]),
+        ("comma", n_comma + n_space, f"{n_comma + n_space} comma", ["missing-comma", "comma-no-space"]),
+        ("lord", n_lord, f"{n_lord} Lord/LORD", ["lord-form"]),
+    ]
+    pill_html = []
+    for css, count, text, targets in pills:
+        target = next((t for t in targets if counts.get(t, 0)), None)
+        if count and target:
+            pill_html.append(f'<a class="pc {css}" href="#sec-{target}">{text}</a>')
+        else:
+            pill_html.append(f'<span class="pc {css}">{text}</span>')
+    html_parts.append(f'<span class="panel-counts">{"".join(pill_html)}</span>')
     html_parts.append('</div>')  # panel-header
 
     for itype, label, css, count, explanation in sections:
         if count == 0:
             continue
         group_issues = [iss for iss in issues if iss["type"] == itype]
-        html_parts.append(f'<div class="panel-section {css}">')
+        html_parts.append(f'<div class="panel-section {css}" id="sec-{itype}">')
         html_parts.append(f'<div class="section-heading">{label} <span class="section-count">{count}</span></div>')
         html_parts.append(f'<div class="section-explain">{explanation}</div>')
         html_parts.append('<ol class="issue-list">')
@@ -1361,6 +1369,9 @@ p.root-out-of-order strong:first-child {
 .pc.all-clear { background: #d4edda; color: #155724; }
 .pc.variant  { background: #d4edda; color: #0a6640; }
 .pc.order    { background: #fff0d4; color: #b85c00; }
+a.pc { text-decoration: none; cursor: pointer; }
+a.pc:hover { filter: brightness(0.93); box-shadow: 0 0 0 2px rgba(255,255,255,0.6); }
+.panel-section { scroll-margin-top: 150px; }
 
 .panel-section { border-bottom: 1px solid #eee; padding: 10px 14px; }
 .panel-missing  .section-heading { color: #cc0000; }
