@@ -161,7 +161,7 @@ def comma_flag_html(issue_id, problem):
     else:
         label, advice = "Missing space", "Add a space after the comma, before this reference"
     return (
-        f'<span class="ref-pair" id="{issue_id}"><span class="comma-flag">▾</span>'
+        f'<span class="ref-pair comma-pair" id="{issue_id}"><span class="comma-flag">▾</span>'
         f'<span class="tooltip"><span class="tip-label tip-comma">{label}</span>'
         f"{advice}: <strong>{html.escape(problem.ref_text)}</strong></span></span>"
     )

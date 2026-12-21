@@ -1550,7 +1550,15 @@ a.pc:hover { filter: brightness(0.93); box-shadow: 0 0 0 2px rgba(255,255,255,0.
     background: #ffe6e6;
     border-radius: 2px;
     padding: 0 2px;
+    margin: 0 4px 0 6px;
     cursor: help;
+}
+/* the jump highlight goes round the marker only, so it never covers the comma beside it */
+.comma-pair:target { outline: none; animation: none; }
+.comma-pair:target > .comma-flag {
+    outline: 2px solid #f5a623;
+    outline-offset: 1px;
+    animation: flash 1.8s ease-out;
 }
 .lord-flag {
     background: #ece4ff;
